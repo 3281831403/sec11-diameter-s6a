@@ -29,6 +29,7 @@ DEST_REALM = 283
 AUTH_STATE = 277
 USER_NAME = 1
 RESULT_CODE = 268
+RESULT_SUCCESS = 2001
 SUB_DATA = 1400
 APN_CONFIG = 1430
 SERVICE_SELECTION = 493
@@ -54,7 +55,8 @@ def _text(value, limit):
 
 def _hex(data_hex, limit):
     text = _text(data_hex, limit)
-    text = text.lower()
+    # The wire contract accepts only lowercase hex digits plus decimal
+    # digits; upper-case A-F are not part of the alphabet.
     if len(text) % 2 or any(char not in HEX for char in text):
         raise ValueError(ERROR)
     return bytes.fromhex(text)
@@ -71,9 +73,9 @@ def parse_avp_list(raw):
         code = int.from_bytes(data[index : index + 4], "big")
         flags = data[index + 4]
         length = int.from_bytes(data[index + 5 : index + 8], "big")
-        if flags & ~FLAG_ALLOWED and flags & 0x01:
+        if flags & ~FLAG_ALLOWED:
             raise ValueError(ERROR)
-        if length < 8:
+        if length < 8 or length % 4 != 0:
             raise ValueError(ERROR)
         if index + length > len(data):
             raise ValueError(ERROR)
@@ -121,12 +123,12 @@ def build_message(command, flags, avps):
 def parse_message(data_hex):
     """Read one message header and its AVP block."""
     raw = _hex(data_hex, 20000)
-    if len(raw) < HEADER + 8:
+    if len(raw) < HEADER:
         raise ValueError(ERROR)
     if raw[0] != 1:
         raise ValueError(ERROR)
     length = int.from_bytes(raw[1:4], "big")
-    if length > len(raw):
+    if length != len(raw):
         raise ValueError(ERROR)
     flags = raw[4]
     command = int.from_bytes(raw[5:8], "big")
@@ -167,11 +169,21 @@ def subscription_data(avps):
     """Decode the grouped subscription data into plain values."""
     grouped = parse_avp_list(_one(avps, SUB_DATA))
     apn = parse_avp_list(_one(grouped, APN_CONFIG))
-    service = _text(_one(apn, SERVICE_SELECTION).rstrip(b"\x00").decode("ascii"), 64)
+    service_raw = _one(apn, SERVICE_SELECTION).rstrip(b"\x00")
+    try:
+        service = service_raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError(ERROR) from exc
+    if not service:
+        raise ValueError(ERROR)
     ambr = parse_avp_list(_one(apn, AMBR))
-    uplink = int.from_bytes(_one(ambr, BANDWIDTH_UL), "big")
-    downlink = int.from_bytes(_one(ambr, BANDWIDTH_DL), "big")
-    if not 1 <= uplink <= 1000000 or not 1 <= downlink <= 1000000:
+    raw_uplink = _one(ambr, BANDWIDTH_UL)
+    raw_downlink = _one(ambr, BANDWIDTH_DL)
+    if len(raw_uplink) != 4 or len(raw_downlink) != 4:
+        raise ValueError(ERROR)
+    uplink = int.from_bytes(raw_uplink, "big")
+    downlink = int.from_bytes(raw_downlink, "big")
+    if uplink < 1 or downlink < 1:
         raise ValueError(ERROR)
     return {"apn": service, "ul": uplink, "dl": downlink}
 
@@ -188,9 +200,15 @@ def check_pair(request, answer):
     if request["end_to_end"] != answer["end_to_end"]:
         result["reason"] = "end_to_end_mismatch"
         return result
-    request_session = _one(request["avps"], SESSION)
-    answer_session = _one(answer["avps"], SESSION)
-    if not answer_session.startswith(request_session):
+    try:
+        request_session = _one(request["avps"], SESSION)
+        answer_session = _one(answer["avps"], SESSION)
+    except (TypeError, ValueError):
+        result["reason"] = "session_mismatch"
+        return result
+    # Verbatim equality: a session id that merely shares a prefix is a
+    # different session and must not match.
+    if request_session != answer_session:
         result["reason"] = "session_mismatch"
         return result
     result["state"] = "ok"
@@ -201,7 +219,9 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    # The stage at which the chain stops has already been entered, so the
+    # walked prefix includes it; no credential is ever produced.
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["credential"] = ""
     return result
 
@@ -222,15 +242,18 @@ def exchange(request_hex, answer_hex):
         request = parse_message(request_hex)
     except (TypeError, ValueError):
         return _reject(result, "request", "malformed_request")
-    if request["flags"] & 0:
+    if not (request["flags"] & FLAG_REQUEST):
         return _reject(result, "request", "not_a_request")
     try:
-        _required(request["avps"], (SESSION, ORIGIN_HOST, ORIGIN_REALM,
-                                    AUTH_STATE, USER_NAME))
-        if SESSION not in [avp["code"] for avp in request["avps"]]:
-            return _reject(result, "request", "session_id_first")
+        _required(
+            request["avps"],
+            (SESSION, ORIGIN_HOST, ORIGIN_REALM, DEST_REALM,
+             AUTH_STATE, USER_NAME),
+        )
     except (TypeError, ValueError):
         return _reject(result, "request", "missing_avp")
+    if request["avps"][0]["code"] != SESSION:
+        return _reject(result, "request", "session_id_first")
     try:
         answer = parse_message(answer_hex)
     except (TypeError, ValueError):
@@ -244,23 +267,27 @@ def exchange(request_hex, answer_hex):
     matched = check_pair(request, answer)
     if matched["state"] != "ok":
         return _reject(result, "match", matched["reason"])
-    code = int.from_bytes(_one(answer["avps"], RESULT_CODE), "big")
-    if not str(code).startswith("2"):
-        if 5000 <= code < 6000:
+    try:
+        result_code = int.from_bytes(_one(answer["avps"], RESULT_CODE), "big")
+    except (TypeError, ValueError):
+        return _reject(result, "result", "result_error")
+    if result_code != RESULT_SUCCESS:
+        if 5000 <= result_code < 6000:
             return _reject(result, "result", "result_error")
         return _reject(result, "result", "unexpected_result")
     try:
         data = subscription_data(answer["avps"])
+        material = "|".join(
+            [
+                _one(request["avps"], SESSION).decode("ascii"),
+                data["apn"],
+                str(data["ul"]),
+                str(data["dl"]),
+            ]
+        )
+        credential = hashlib.sha256(material.encode("ascii")).hexdigest()[:16]
     except (TypeError, ValueError):
         return _reject(result, "grant", "malformed_subscription")
-    material = "|".join(
-        [
-            _one(request["avps"], SESSION).decode("ascii"),
-            data["apn"],
-            str(data["ul"]),
-            str(data["dl"]),
-        ]
-    )
     result.update(
         state="granted",
         stage="grant",
@@ -268,6 +295,6 @@ def exchange(request_hex, answer_hex):
         apn=data["apn"],
         ul=data["ul"],
         dl=data["dl"],
-        credential=hashlib.sha256(material.encode("ascii")).hexdigest()[:16],
+        credential=credential,
     )
     return result
